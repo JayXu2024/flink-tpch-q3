@@ -1,0 +1,19 @@
+.DS_Store
+
+# Maven
+target/
+*.log
+
+# Java
+*.class
+
+# IDEs
+.idea/
+*.iml
+.vscode/
+
+# OS / temp
+*.swp
+*.tmp
+*.bak
+
