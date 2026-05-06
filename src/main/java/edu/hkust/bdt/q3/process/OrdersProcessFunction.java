@@ -1,97 +1,137 @@
 package edu.hkust.bdt.q3.process;
 
+import edu.hkust.bdt.q3.model.Customer;
 import edu.hkust.bdt.q3.model.Order;
-import org.apache.flink.streaming.api.functions.ProcessFunction;
+import org.apache.flink.api.common.state.ListState;
+import org.apache.flink.api.common.state.ListStateDescriptor;
+import org.apache.flink.api.common.state.ValueState;
+import org.apache.flink.api.common.state.ValueStateDescriptor;
+import org.apache.flink.configuration.Configuration;
+import org.apache.flink.streaming.api.functions.co.KeyedCoProcessFunction;
 import org.apache.flink.util.Collector;
 
+import java.io.Serializable;
 import java.time.LocalDate;
 
 /**
- * Orders branch for TPC-H Q3:
+ * OrdersProcessFunction (double-input, keyed):
  *
- * <pre>
- * AND o_orderdate &lt; date '1995-03-13'
- * </pre>
+ * <ul>
+ *   <li>Input #1: filtered Customer stream (contains c_custkey)
+ *   <li>Input #2: raw Orders stream parsed as {@link Order} (contains o_orderkey, o_custkey, o_orderdate, o_shippriority)
+ *   <li>keyBy: both streams keyed by custKey (c_custkey / o_custkey)
+ * </ul>
  *
- * Input is orders raw lines like:
- * +OR1|3691|O|194029.55|1996-01-02|5-LOW|Clerk#...|0|...|
+ * <p>Implements the join condition {@code c_custkey = o_custkey} under change-log (+/-) updates:
+ *
+ * <ol>
+ *   <li>Customer arrives first: mark customer as alive, then forward future qualifying orders immediately.
+ *   <li>Order arrives first: buffer the order until the matching customer becomes alive.
+ *   <li>Order filter: only keep {@code o_orderdate < '1995-03-13'}.
+ * </ol>
+ *
+ * <p>Output is an "effective orders" stream that only retains:
+ * {@code o_orderkey, o_orderdate, o_shippriority} (+/- via {@code isInsert}).
  */
-public class OrdersProcessFunction extends ProcessFunction<String, Order> {
-
-  // After the first header column (+ORxxx), the remaining tokens are:
-  // 0 o_custkey, 1 o_orderstatus, 2 o_totalprice, 3 o_orderdate, 4 o_orderpriority,
-  // 5 o_clerk, 6 o_shippriority, 7 o_comment
-  private static final int IDX_O_CUSTKEY = 0;
-  private static final int IDX_O_ORDERDATE = 3;
-  private static final int IDX_O_SHIPPRIORITY = 6;
+public class OrdersProcessFunction
+    extends KeyedCoProcessFunction<Long, Customer, Order, OrdersProcessFunction.ValidOrder> {
 
   private static final long ORDERDATE_BEFORE_EPOCH_DAY = LocalDate.parse("1995-03-13").toEpochDay();
 
+  /** Whether the filtered customer exists for this {@code custKey}. */
+  private transient ValueState<Boolean> customerAlive;
+
+  /** Buffer orders that arrived before we saw the matching customer insert. */
+  private transient ListState<Order> pendingOrders;
+
   @Override
-  public void processElement(String line, Context ctx, Collector<Order> out) {
-    if (line == null) {
-      return;
-    }
-    String s = line.trim();
-    if (s.isEmpty() || s.length() < 4) {
+  public void open(Configuration parameters) {
+    customerAlive = getRuntimeContext().getState(new ValueStateDescriptor<>("customerAlive", Boolean.class));
+    pendingOrders = getRuntimeContext().getListState(new ListStateDescriptor<>("pendingOrders", Order.class));
+  }
+
+  @Override
+  public void processElement1(Customer customer, Context ctx, Collector<ValidOrder> out) throws Exception {
+    if (customer == null) {
       return;
     }
 
-    char sign = s.charAt(0);
-    boolean isInsert;
-    if (sign == '+') {
-      isInsert = true;
-    } else if (sign == '-') {
-      isInsert = false;
+    if (customer.isInsert) {
+      // 1) Customer first: customer becomes alive => release buffered qualifying orders.
+      customerAlive.update(true);
+      for (Order o : pendingOrders.get()) {
+        emitIfQualifies(o, out);
+      }
+      pendingOrders.clear();
     } else {
+      // Customer delete: clear buffer and block until next insert.
+      customerAlive.update(false);
+      pendingOrders.clear();
+    }
+  }
+
+  @Override
+  public void processElement2(Order order, Context ctx, Collector<ValidOrder> out) throws Exception {
+    if (order == null) {
       return;
     }
 
-    int bar = s.indexOf('|');
-    if (bar < 0) {
+    // 3) Filter order by date (WHERE clause).
+    if (!(order.orderDateEpochDay < ORDERDATE_BEFORE_EPOCH_DAY)) {
       return;
     }
 
-    String header = s.substring(1, bar); // OR123...
-    if (!header.startsWith("OR") || header.length() < 3) {
+    Boolean alive = customerAlive.value();
+    if (alive != null && alive) {
+      // Customer already alive => forward directly.
+      emitIfQualifies(order, out);
+    } else {
+      // 2) Order first: buffer until customer insert.
+      // Defensive copy: the job enables object reuse; keep state values isolated.
+      pendingOrders.add(
+          new Order(order.isInsert, order.orderKey, order.custKey, order.orderDateEpochDay, order.shipPriority));
+    }
+  }
+
+  private static void emitIfQualifies(Order o, Collector<ValidOrder> out) {
+    if (o == null) {
       return;
     }
-
-    long orderKey;
-    try {
-      orderKey = Long.parseLong(header.substring(2));
-    } catch (NumberFormatException ex) {
+    if (!(o.orderDateEpochDay < ORDERDATE_BEFORE_EPOCH_DAY)) {
       return;
     }
+    out.collect(new ValidOrder(o.isInsert, o.orderKey, o.orderDateEpochDay, o.shipPriority));
+  }
 
-    String rest = s.substring(bar + 1);
-    String[] tokens = rest.split("\\|", -1);
-    if (tokens.length > 0 && tokens[tokens.length - 1].isEmpty()) {
-      String[] trimmed = new String[tokens.length - 1];
-      System.arraycopy(tokens, 0, trimmed, 0, trimmed.length);
-      tokens = trimmed;
+  /** Minimal order record for downstream processing. */
+  public static class ValidOrder implements Serializable {
+    public boolean isInsert;
+    public long orderKey;
+    public long orderDateEpochDay;
+    public int shipPriority;
+
+    public ValidOrder() {}
+
+    public ValidOrder(boolean isInsert, long orderKey, long orderDateEpochDay, int shipPriority) {
+      this.isInsert = isInsert;
+      this.orderKey = orderKey;
+      this.orderDateEpochDay = orderDateEpochDay;
+      this.shipPriority = shipPriority;
     }
 
-    if (tokens.length <= IDX_O_SHIPPRIORITY) {
-      return;
+    @Override
+    public String toString() {
+      return "ValidOrder{"
+          + "isInsert="
+          + isInsert
+          + ", orderKey="
+          + orderKey
+          + ", orderDateEpochDay="
+          + orderDateEpochDay
+          + ", shipPriority="
+          + shipPriority
+          + '}';
     }
-
-    long custKey;
-    long orderDateEpochDay;
-    int shipPriority;
-    try {
-      custKey = Long.parseLong(tokens[IDX_O_CUSTKEY]);
-      orderDateEpochDay = LocalDate.parse(tokens[IDX_O_ORDERDATE]).toEpochDay();
-      shipPriority = Integer.parseInt(tokens[IDX_O_SHIPPRIORITY]);
-    } catch (Exception ex) {
-      return;
-    }
-
-    if (!(orderDateEpochDay < ORDERDATE_BEFORE_EPOCH_DAY)) {
-      return;
-    }
-
-    out.collect(new Order(isInsert, orderKey, custKey, orderDateEpochDay, shipPriority));
   }
 }
 
