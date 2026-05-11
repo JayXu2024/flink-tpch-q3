@@ -17,3 +17,24 @@ target/
 *.tmp
 *.bak
 
+# TPC-H generated data files — DO NOT COMMIT
+data_sf*/
+input_data_sf*.csv
+input_data_all.csv
+*.tbl
+config_sf*.ini
+
+# Generated verification / benchmark outputs
+benchmark_summary.csv
+q3_result*.csv
+actual_*.csv
+expected_*.csv
+/tmp/*.csv
+/tmp/*.log
+
+# External dependency (Cquirrel framework, separately versioned)
+Cquirrel-release-main/
+
+# Generated JAR
+flink-tpch-q3-*.jar
+
