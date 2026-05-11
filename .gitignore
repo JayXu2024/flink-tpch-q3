@@ -35,6 +35,7 @@ expected_*.csv
 # External dependency (Cquirrel framework, separately versioned)
 Cquirrel-release-main/
 
-# Generated JAR
+# Maven build artifact
+output.text
 flink-tpch-q3-*.jar
 
